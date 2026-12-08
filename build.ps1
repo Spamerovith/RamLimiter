@@ -25,7 +25,7 @@ Copy-Item $exe $appDir
 
 # Исходники (без target, результатов сборки и секретов)
 Get-ChildItem $srcDir -Force | Remove-Item -Recurse -Force
-foreach ($f in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'build.ps1', 'CLAUDE.md', 'README.md') {
+foreach ($f in 'Cargo.toml', 'Cargo.lock', 'build.rs', 'build.ps1', 'release.ps1', '.gitignore', 'CLAUDE.md', 'README.md') {
     $p = Join-Path $root $f
     if (Test-Path $p) { Copy-Item $p $srcDir }
 }
