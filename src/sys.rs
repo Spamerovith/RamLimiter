@@ -407,9 +407,9 @@ pub fn open_url(url: &str) {
 }
 
 /// Перезапуск с правами администратора (покажет запрос UAC).
-pub fn restart_as_admin() -> bool {
+pub fn restart_as_admin(params: &str) -> bool {
     match std::env::current_exe() {
-        Ok(exe) => shell_execute("runas", &exe.display().to_string(), "--wait"),
+        Ok(exe) => shell_execute("runas", &exe.display().to_string(), params),
         Err(_) => false,
     }
 }

@@ -33,6 +33,16 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // Сразу при запуске просим права администратора (окно UAC Windows).
+    // Если пользователь откажется, продолжаем работу без них.
+    if !sys::is_admin() {
+        let mut params: Vec<&str> = args.iter().map(|s| s.as_str()).filter(|a| *a != "--wait").collect();
+        params.push("--wait");
+        if sys::restart_as_admin(&params.join(" ")) {
+            return Ok(());
+        }
+    }
+
     sys::enable_privileges();
     let cfg = config::Config::load();
     let shared = engine::start(cfg);

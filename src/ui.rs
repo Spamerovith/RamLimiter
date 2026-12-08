@@ -118,7 +118,6 @@ pub struct App {
     next_upd_check: Instant,
     toast: Option<(String, Instant)>,
     installing: bool,
-    admin_prompt: bool,
 }
 
 impl App {
@@ -141,7 +140,6 @@ impl App {
             next_upd_check: Instant::now() + Duration::from_secs(3),
             toast,
             installing: false,
-            admin_prompt: !sys::is_admin(),
         }
     }
 
@@ -407,7 +405,6 @@ impl eframe::App for App {
             });
 
         self.draw_toast(ctx);
-        self.draw_admin_prompt(ctx);
 
         if cfg != orig {
             self.shared.lock().unwrap().cfg = cfg;
@@ -462,7 +459,7 @@ impl App {
                         .clicked()
                     {
                         self.save_now();
-                        if sys::restart_as_admin() {
+                        if sys::restart_as_admin("--wait") {
                             engine::restore_all(&self.shared);
                             std::process::exit(0);
                         }
@@ -967,7 +964,7 @@ impl App {
                         hint(ui, "Без прав администратора ограничиваются только ваши приложения.");
                         if ui.button("Перезапустить от администратора").clicked() {
                             self.save_now();
-                            if sys::restart_as_admin() {
+                            if sys::restart_as_admin("--wait") {
                                 engine::restore_all(&self.shared);
                                 std::process::exit(0);
                             }
@@ -1011,56 +1008,6 @@ impl App {
                 });
             });
         });
-    }
-
-    /// При каждом запуске без прав администратора предлагает перезапуститься с ними.
-    fn draw_admin_prompt(&mut self, ctx: &Context) {
-        if !self.admin_prompt || self.minimize_pending {
-            return;
-        }
-        // затемнение фона
-        let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("admin_dim"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(screen.min)
-            .show(ctx, |ui| {
-                ui.allocate_response(screen.size(), Sense::click());
-                ui.painter().rect_filled(screen, 0.0, alpha(Color32::BLACK, 150));
-            });
-        egui::Area::new(egui::Id::new("admin_prompt"))
-            .order(egui::Order::Tooltip)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                Frame::new()
-                    .fill(CARD)
-                    .stroke(Stroke::new(1.0_f32, alpha(ACCENT, 160)))
-                    .corner_radius(16)
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        ui.set_width(420.0);
-                        ui.label(RichText::new("🛡 Запустить от администратора?").family(bold()).size(18.0));
-                        ui.add_space(4.0);
-                        hint(ui, "С правами администратора RamLimiter сможет ограничивать все приложения, включая службы и программы, запущенные от имени системы. Без них доступны только ваши приложения.");
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            let b = Button::new(RichText::new("Перезапустить от администратора").family(bold()).color(Color32::WHITE))
-                                .fill(ACCENT)
-                                .min_size(vec2(250.0, 34.0));
-                            if ui.add(b).clicked() {
-                                self.save_now();
-                                if sys::restart_as_admin() {
-                                    engine::restore_all(&self.shared);
-                                    std::process::exit(0);
-                                }
-                                self.admin_prompt = false;
-                                self.toast = Some(("Запуск от администратора отменён".into(), Instant::now()));
-                            }
-                            if ui.add(Button::new(RichText::new("Не сейчас").color(MUTED)).min_size(vec2(110.0, 34.0))).clicked() {
-                                self.admin_prompt = false;
-                            }
-                        });
-                    });
-            });
     }
 
     fn draw_toast(&mut self, ctx: &Context) {
