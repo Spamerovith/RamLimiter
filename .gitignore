@@ -1,0 +1,6 @@
+/target/
+/RamLimiter/
+/Исходники/
+CLAUDE.md
+*.exe
+.env
