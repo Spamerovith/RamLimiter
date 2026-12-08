@@ -262,7 +262,8 @@ pub fn trim_to(pid: u32, target: u64) -> Option<u64> {
             QUOTA_LIMITS_HARDWS_MIN_DISABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
         );
         let mut after = counters(h).map(|c| c.0);
-        let too_big = after.map(|a| a > target + target / 5).unwrap_or(true);
+        // Полностью опустошаем рабочий набор только если мягкое ужатие не сработало
+        let too_big = after.map(|a| a > target + target / 2).unwrap_or(true);
         if ok == 0 || too_big {
             K32EmptyWorkingSet(h);
             after = counters(h).map(|c| c.0);
@@ -417,7 +418,7 @@ pub fn restart_as_admin(params: &str) -> bool {
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "RamLimiter";
 
-pub fn autostart_enabled() -> bool {
+fn run_key_exists() -> bool {
     unsafe {
         let mut key: HKEY = std::ptr::null_mut();
         let sub = wide(RUN_KEY);
@@ -439,7 +440,7 @@ pub fn autostart_enabled() -> bool {
     }
 }
 
-pub fn set_autostart(on: bool) -> bool {
+fn set_run_key(on: bool) -> bool {
     unsafe {
         let mut key: HKEY = std::ptr::null_mut();
         let sub = wide(RUN_KEY);
@@ -464,4 +465,157 @@ pub fn set_autostart(on: bool) -> bool {
         RegCloseKey(key);
         r == 0
     }
+}
+
+// ---------- Автозапуск через Планировщик заданий ----------
+// Задание запускается при входе в Windows сразу с правами администратора,
+// поэтому окна UAC при каждом входе нет.
+
+const TASK_NAME: &str = "RamLimiter";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden(cmd: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new(cmd);
+    c.creation_flags(CREATE_NO_WINDOW);
+    c
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn task_exists() -> bool {
+    hidden("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn autostart_enabled() -> bool {
+    task_exists() || run_key_exists()
+}
+
+/// Включает/выключает автозапуск. Для задания с правами администратора
+/// сама программа должна быть запущена от администратора.
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    if !on {
+        let _ = set_run_key(false);
+        if task_exists() {
+            let ok = hidden("schtasks.exe")
+                .args(["/Delete", "/TN", TASK_NAME, "/F"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !ok {
+                return Err("Не удалось удалить задание автозапуска".into());
+            }
+        }
+        return Ok(());
+    }
+    if !is_admin() {
+        return Err("Нужны права администратора".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let user = format!(
+        "{}\\{}",
+        std::env::var("USERDOMAIN").unwrap_or_default(),
+        std::env::var("USERNAME").unwrap_or_default()
+    );
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>RamLimiter: контроль оперативной памяти</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId><Delay>PT5S</Delay></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <Enabled>true</Enabled>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{cmd}</Command><Arguments>--minimized</Arguments></Exec>
+  </Actions>
+</Task>"#,
+        user = xml_escape(&user),
+        cmd = xml_escape(&exe.display().to_string())
+    );
+    let path = std::env::temp_dir().join("ramlimiter-task.xml");
+    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    let out = hidden("schtasks.exe")
+        .args(["/Create", "/TN", TASK_NAME, "/XML"])
+        .arg(&path)
+        .arg("/F")
+        .output();
+    let _ = std::fs::remove_file(&path);
+    match out {
+        Ok(o) if o.status.success() => {
+            // старый вариант автозапуска через реестр больше не нужен
+            let _ = set_run_key(false);
+            Ok(())
+        }
+        Ok(_) => Err("Планировщик заданий отказал в создании задания".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Если задание автозапуска указывает на другой путь (программу перенесли),
+/// пересоздаёт его на текущий exe.
+pub fn refresh_autostart_path() {
+    if !is_admin() || !task_exists() {
+        return;
+    }
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    let xml = hidden("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    if !xml.contains(&xml_escape(&exe)) {
+        let _ = set_autostart(true);
+    }
+}
+
+// ---------- Сжатие памяти Windows ----------
+
+fn powershell(script: &str) -> Option<String> {
+    hidden("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+}
+
+/// Включено ли сжатие памяти (None, если узнать не удалось).
+pub fn memory_compression_enabled() -> Option<bool> {
+    match powershell("(Get-MMAgent).MemoryCompression")?.as_str() {
+        "True" => Some(true),
+        "False" => Some(false),
+        _ => None,
+    }
+}
+
+/// Включает/выключает сжатие памяти. Действует после перезагрузки.
+pub fn set_memory_compression(on: bool) -> bool {
+    let cmd = if on {
+        "Enable-MMAgent -MemoryCompression -ErrorAction Stop; 'ok'"
+    } else {
+        "Disable-MMAgent -MemoryCompression -ErrorAction Stop; 'ok'"
+    };
+    powershell(cmd).map(|s| s.ends_with("ok")).unwrap_or(false)
 }

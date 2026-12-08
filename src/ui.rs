@@ -58,6 +58,11 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
+/// Предлагаемый лимит: 70% от текущего объёма, кратно 64 МБ.
+fn suggest_mb(ws: u64) -> u64 {
+    ((((ws / MB) as f64 * 0.7) / 64.0).round() as u64 * 64).max(64)
+}
+
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -98,6 +103,13 @@ enum Tab {
     Settings,
 }
 
+struct AddDialog {
+    name: String,
+    ws: u64,
+    mb: u64,
+    auto: bool,
+}
+
 enum Action {
     AddRule(String, u64),
     GoLimits,
@@ -118,6 +130,10 @@ pub struct App {
     next_upd_check: Instant,
     toast: Option<(String, Instant)>,
     installing: bool,
+    add_dialog: Option<AddDialog>,
+    /// Состояние сжатия памяти Windows: None = ещё выясняем.
+    compression: Arc<Mutex<Option<Option<bool>>>>,
+    compression_changed: bool,
 }
 
 impl App {
@@ -125,6 +141,27 @@ impl App {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         let toast = updated.then(|| (format!("Обновлено до версии {VERSION}"), Instant::now()));
+        let admin = sys::is_admin();
+        // Первый запуск: включаем автозапуск по умолчанию
+        if !Config::exists() {
+            if admin {
+                let _ = sys::set_autostart(true);
+            }
+            if let Ok(s) = shared.lock() {
+                s.cfg.save();
+            }
+        }
+        std::thread::spawn(sys::refresh_autostart_path);
+        let compression = Arc::new(Mutex::new(None));
+        {
+            let c = compression.clone();
+            std::thread::spawn(move || {
+                let v = sys::memory_compression_enabled();
+                if let Ok(mut s) = c.lock() {
+                    *s = Some(v);
+                }
+            });
+        }
         Self {
             shared,
             upd: Arc::new(Mutex::new(UpdState::Idle)),
@@ -135,11 +172,14 @@ impl App {
             minimize_pending: minimized,
             save_at: None,
             autostart: sys::autostart_enabled(),
-            admin: sys::is_admin(),
+            admin,
             upd_dismissed: false,
             next_upd_check: Instant::now() + Duration::from_secs(3),
             toast,
             installing: false,
+            add_dialog: None,
+            compression,
+            compression_changed: false,
         }
     }
 
@@ -404,6 +444,7 @@ impl eframe::App for App {
                 }
             });
 
+        self.draw_add_dialog(ctx, &mut cfg);
         self.draw_toast(ctx);
 
         if cfg != orig {
@@ -445,6 +486,14 @@ impl App {
                 };
                 ui.label(RichText::new(txt).color(col).size(13.5));
                 ui.add_space(10.0);
+                let gear = Button::new(RichText::new("⚙").size(18.0).color(if self.tab == Tab::Settings { Color32::WHITE } else { MUTED }))
+                    .fill(if self.tab == Tab::Settings { ACCENT } else { CARD })
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(16)
+                    .min_size(vec2(34.0, 32.0));
+                if ui.add(gear).on_hover_text("Настройки и автозапуск").clicked() {
+                    self.tab = Tab::Settings;
+                }
                 if self.admin {
                     ui.label(RichText::new("🛡 Администратор").size(12.5).color(MUTED))
                         .on_hover_text("Доступны все процессы, включая системные службы");
@@ -733,7 +782,7 @@ impl App {
                             // полоса памяти
                             let bar = Rect::from_min_size(pos2(rect.left() + w * 0.52, cy - 3.0), vec2((w * 0.25).max(40.0), 6.0));
                             let (frac, col) = match rule {
-                                Some(r) if r.enabled => {
+                                Some(r) if r.enabled && !r.auto => {
                                     let lim = r.limit_mb * MB;
                                     let c = if g.ws > lim + lim / 10 { ORANGE } else { GREEN };
                                     (g.ws as f32 / lim.max(1) as f32, c)
@@ -752,9 +801,16 @@ impl App {
 
                             let btn_rect = Rect::from_min_size(pos2(rect.right() - 118.0, cy - 14.0), vec2(108.0, 28.0));
                             if critical {
+                                let tip = if g.key == "memory compression" {
+                                    "Сжатая память Windows. Сюда попадают данные, выгруженные из приложений,\nв сжатом виде: они занимают в 2–3 раза меньше, чем в самом приложении.\nЕсли мешает, сжатие можно выключить в «Настройках»."
+                                } else {
+                                    "Системный процесс Windows: RamLimiter его не трогает"
+                                };
+                                let hr = ui.allocate_rect(btn_rect, Sense::hover());
                                 ui.painter().text(btn_rect.center(), Align2::CENTER_CENTER, "системный", FontId::proportional(12.0), MUTED);
+                                hr.on_hover_text(tip);
                             } else if let Some(r) = rule {
-                                let txt = format!("≤ {}", fmt_bytes(r.limit_mb * MB));
+                                let txt = if r.auto { "Авто".to_string() } else { format!("≤ {}", fmt_bytes(r.limit_mb * MB)) };
                                 let b = Button::new(RichText::new(txt).size(12.5).color(if r.enabled { GREEN } else { MUTED }))
                                     .fill(alpha(if r.enabled { GREEN } else { MUTED }, 28))
                                     .stroke(Stroke::new(1.0_f32, alpha(if r.enabled { GREEN } else { MUTED }, 90)))
@@ -767,11 +823,10 @@ impl App {
                                     .fill(CARD2)
                                     .stroke(Stroke::new(1.0_f32, BORDER))
                                     .corner_radius(14);
-                                let ws_mb = g.ws / MB;
-                                let suggested = (((ws_mb as f64 * 0.7) / 64.0).round() as u64 * 64).max(64);
+                                let suggested = suggest_mb(g.ws);
                                 if ui
                                     .put(btn_rect, b)
-                                    .on_hover_text(format!("Ограничить {} до {} МБ (можно изменить во вкладке «Лимиты»)", g.name, suggested))
+                                    .on_hover_text(format!("Ограничить память {}", g.name))
                                     .clicked()
                                 {
                                     action = Some(Action::AddRule(g.name.clone(), suggested));
@@ -783,8 +838,8 @@ impl App {
         let _ = mem;
         match action {
             Some(Action::AddRule(name, mb)) => {
-                cfg.rules.push(Rule { name: name.clone(), limit_mb: mb, enabled: true });
-                self.toast = Some((format!("{name}: лимит {mb} МБ"), Instant::now()));
+                let ws = groups.iter().find(|g| g.name == name).map(|g| g.ws).unwrap_or(0);
+                self.add_dialog = Some(AddDialog { name, ws, mb, auto: false });
             }
             Some(Action::GoLimits) => self.tab = Tab::Limits,
             None => {}
@@ -801,20 +856,18 @@ impl App {
                         .desired_width(260.0)
                         .margin(Margin::symmetric(10, 6)),
                 );
-                ui.add(egui::DragValue::new(&mut self.new_mb).range(64..=262_144).speed(16).suffix(" МБ"));
                 let can = !self.new_name.trim().is_empty();
-                let b = Button::new(RichText::new("Добавить лимит").color(Color32::WHITE)).fill(if can { ACCENT } else { OFF });
+                let b = Button::new(RichText::new("Добавить лимит…").color(Color32::WHITE)).fill(if can { ACCENT } else { OFF });
                 if ui.add_enabled(can, b).clicked() {
                     let key = engine::normalize(&self.new_name);
                     if engine::is_critical(&key) {
                         self.toast = Some(("Системные процессы ограничивать нельзя".into(), Instant::now()));
-                    } else if let Some(r) = cfg.rules.iter_mut().find(|r| engine::normalize(&r.name) == key) {
-                        r.limit_mb = self.new_mb;
-                        r.enabled = true;
                     } else {
-                        cfg.rules.push(Rule { name: self.new_name.trim().to_string(), limit_mb: self.new_mb, enabled: true });
+                        let ws = groups.iter().find(|g| g.key == key).map(|g| g.ws).unwrap_or(0);
+                        let mb = if ws > 0 { suggest_mb(ws) } else { self.new_mb };
+                        self.add_dialog = Some(AddDialog { name: self.new_name.trim().to_string(), ws, mb, auto: false });
+                        self.new_name.clear();
                     }
-                    self.new_name.clear();
                 }
             });
             hint(ui, "Когда приложение превышает лимит, RamLimiter мягко выгружает лишнее из его оперативной памяти. Данные не теряются и возвращаются мгновенно при обращении.");
@@ -857,10 +910,28 @@ impl App {
                             if ui.add(del).on_hover_text("Удалить лимит").clicked() {
                                 remove = Some(i);
                             }
-                            ui.add(egui::DragValue::new(&mut r.limit_mb).range(64..=262_144).speed(16).suffix(" МБ"));
-                            ui.add(Slider::new(&mut r.limit_mb, 64..=32_768).logarithmic(true).show_value(false));
+                            if !r.auto {
+                                ui.add(egui::DragValue::new(&mut r.limit_mb).range(64..=262_144).speed(16).suffix(" МБ"));
+                                ui.add(Slider::new(&mut r.limit_mb, 64..=32_768).logarithmic(true).show_value(false));
+                            }
+                            ui.add_space(6.0);
+                            ui.checkbox(&mut r.auto, "Авто")
+                                .on_hover_text("RamLimiter сам решает, сколько памяти оставить приложению,\nв зависимости от загрузки памяти компьютера");
                         });
                     });
+                    if r.auto {
+                        progress(ui, cur as f32 / groups.first().map(|g| g.ws).unwrap_or(1).max(1) as f32, if r.enabled { ACCENT } else { OFF }, 6.0);
+                        let status = match g {
+                            None => "Авто-режим · приложение не запущено".to_string(),
+                            Some(_) if !r.enabled => format!("Сейчас {} · лимит выключен", fmt_bytes(cur)),
+                            Some(_) => format!(
+                                "Сейчас {} · авто: ужимается, когда память загружена больше чем на 70%",
+                                fmt_bytes(cur)
+                            ),
+                        };
+                        hint(ui, &status);
+                        return;
+                    }
                     let over = cur > lim;
                     let col = if !r.enabled { OFF } else if over { ORANGE } else { GREEN };
                     progress(ui, cur as f32 / lim.max(1) as f32, col, 6.0);
@@ -945,18 +1016,50 @@ impl App {
                         );
                     });
                 });
+                ui.add_space(10.0);
+                card(ui, |ui| {
+                    section_title(ui, "Сжатие памяти Windows");
+                    let state = self.compression.lock().ok().and_then(|s| *s);
+                    match state {
+                        None => hint(ui, "Проверяем состояние…"),
+                        Some(None) => hint(ui, "Не удалось узнать состояние сжатия памяти."),
+                        Some(Some(on)) => {
+                            let mut v = on;
+                            let resp = ui.add_enabled(self.admin, egui::Checkbox::new(&mut v, "Сжимать выгруженную память"));
+                            if resp.changed() {
+                                if sys::set_memory_compression(v) {
+                                    *self.compression.lock().unwrap() = Some(Some(v));
+                                    self.compression_changed = true;
+                                } else {
+                                    self.toast = Some(("Не удалось изменить сжатие памяти".into(), Instant::now()));
+                                }
+                            }
+                        }
+                    }
+                    hint(ui, "Процесс «Memory Compression» растёт, потому что Windows сжимает данные, выгруженные из приложений. Сжатые данные занимают в 2–3 раза меньше места. Если выключить сжатие, они будут уходить в файл подкачки на диске: «Memory Compression» исчезнет, но возврат данных станет медленнее.");
+                    if self.compression_changed {
+                        ui.label(RichText::new("Изменение вступит в силу после перезагрузки компьютера").size(12.5).color(ORANGE));
+                    }
+                    if !self.admin {
+                        hint(ui, "Для изменения нужны права администратора.");
+                    }
+                });
 
                 let ui = &mut cols[1];
                 card(ui, |ui| {
                     section_title(ui, "Запуск");
                     let mut a = self.autostart;
-                    if ui.checkbox(&mut a, "Запускать вместе с Windows (свёрнуто)").changed() {
-                        if sys::set_autostart(a) {
-                            self.autostart = a;
-                        } else {
-                            self.toast = Some(("Не удалось изменить автозапуск".into(), Instant::now()));
+                    if ui.checkbox(&mut a, "Запускать вместе с Windows").changed() {
+                        match sys::set_autostart(a) {
+                            Ok(()) => {
+                                self.autostart = a;
+                                let msg = if a { "Автозапуск включён" } else { "Автозапуск выключен" };
+                                self.toast = Some((msg.into(), Instant::now()));
+                            }
+                            Err(e) => self.toast = Some((format!("Автозапуск: {e}"), Instant::now())),
                         }
                     }
+                    hint(ui, "Запускается свёрнутым при входе в Windows сразу с правами администратора, без окна подтверждения.");
                     ui.add_space(4.0);
                     if self.admin {
                         hint(ui, "Запущено с правами администратора: доступны все процессы.");
@@ -1008,6 +1111,121 @@ impl App {
                 });
             });
         });
+    }
+
+    /// Окно «Сколько памяти разрешить приложению?»
+    fn draw_add_dialog(&mut self, ctx: &Context, cfg: &mut Config) {
+        let Some(d) = self.add_dialog.as_mut() else { return };
+        let mut close = false;
+        let mut confirm = false;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close = true;
+        }
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("add_dim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                if ui.allocate_response(screen.size(), Sense::click()).clicked() {
+                    close = true;
+                }
+                ui.painter().rect_filled(screen, 0.0, alpha(Color32::BLACK, 150));
+            });
+        egui::Area::new(egui::Id::new("add_dialog"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(CARD)
+                    .stroke(Stroke::new(1.0_f32, alpha(ACCENT, 160)))
+                    .corner_radius(16)
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        ui.set_width(440.0);
+                        ui.label(RichText::new(format!("Лимит для {}", d.name)).family(bold()).size(18.0));
+                        if d.ws > 0 {
+                            hint(ui, &format!("Сейчас использует {}", fmt_bytes(d.ws)));
+                        } else {
+                            hint(ui, "Сейчас не запущено");
+                        }
+                        ui.add_space(8.0);
+
+                        // Переключатель режима
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (auto, label) in [(false, "Свой лимит"), (true, "Авто")] {
+                                let sel = d.auto == auto;
+                                let b = Button::new(RichText::new(label).color(if sel { Color32::WHITE } else { MUTED }))
+                                    .fill(if sel { ACCENT } else { CARD2 })
+                                    .stroke(Stroke::new(1.0_f32, if sel { ACCENT } else { BORDER }))
+                                    .corner_radius(9)
+                                    .min_size(vec2(130.0, 32.0));
+                                if ui.add(b).clicked() {
+                                    d.auto = auto;
+                                }
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        if d.auto {
+                            hint(ui, "RamLimiter сам подбирает лимит: пока памяти хватает, приложение не трогается. Когда память загружена больше чем на 70%, оно ужимается на четверть, больше 85% — вдвое.");
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.add(Slider::new(&mut d.mb, 64..=32_768).logarithmic(true).show_value(false));
+                                ui.add(egui::DragValue::new(&mut d.mb).range(64..=262_144).speed(16).suffix(" МБ"));
+                            });
+                            ui.horizontal(|ui| {
+                                let mut presets: Vec<(String, u64)> = Vec::new();
+                                if d.ws > 0 {
+                                    let cur = d.ws / MB;
+                                    presets.push(("−25%".into(), (cur * 3 / 4).max(64)));
+                                    presets.push(("−50%".into(), (cur / 2).max(64)));
+                                }
+                                presets.push(("512 МБ".into(), 512));
+                                presets.push(("1 ГБ".into(), 1024));
+                                presets.push(("2 ГБ".into(), 2048));
+                                for (label, mb) in presets {
+                                    if ui.add(Button::new(RichText::new(label).size(12.5)).corner_radius(12)).clicked() {
+                                        d.mb = mb;
+                                    }
+                                }
+                            });
+                            hint(ui, "Когда приложение превысит лимит, лишнее мягко выгрузится из оперативной памяти.");
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let ok = Button::new(RichText::new("Добавить").family(bold()).color(Color32::WHITE))
+                                .fill(ACCENT)
+                                .min_size(vec2(140.0, 34.0));
+                            if ui.add(ok).clicked() {
+                                confirm = true;
+                            }
+                            if ui.add(Button::new(RichText::new("Отмена").color(MUTED)).min_size(vec2(100.0, 34.0))).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            confirm = true;
+        }
+        if confirm {
+            let key = engine::normalize(&d.name);
+            let (name, mb, auto) = (d.name.clone(), d.mb, d.auto);
+            if let Some(r) = cfg.rules.iter_mut().find(|r| engine::normalize(&r.name) == key) {
+                r.limit_mb = mb;
+                r.auto = auto;
+                r.enabled = true;
+            } else {
+                cfg.rules.push(Rule { name: name.clone(), limit_mb: mb, enabled: true, auto });
+            }
+            let what = if auto { "авто-лимит".to_string() } else { format!("лимит {}", fmt_bytes(mb * MB)) };
+            self.toast = Some((format!("{name}: {what}"), Instant::now()));
+            close = true;
+        }
+        if close {
+            self.add_dialog = None;
+        }
     }
 
     fn draw_toast(&mut self, ctx: &Context) {

@@ -19,8 +19,18 @@ if ($LASTEXITCODE -ne 0) { Write-Error 'Сборка завершилась ош
 $exe = Join-Path $target 'release\RamLimiter.exe'
 if (-not (Test-Path $exe)) { Write-Error 'RamLimiter.exe не найден'; exit 1 }
 
-# Приложение
-Get-ChildItem $appDir -Force | Remove-Item -Recurse -Force
+# Приложение. Если RamLimiter запущен из этой папки, его exe занят:
+# переименовываем его в .exe.old (программа сама удалит его при следующем запуске).
+$running = Join-Path $appDir 'RamLimiter.exe'
+if (Test-Path $running) {
+    try { Remove-Item $running -Force -ErrorAction Stop }
+    catch {
+        $old = "$running.old"
+        Remove-Item $old -Force -ErrorAction SilentlyContinue
+        Rename-Item $running 'RamLimiter.exe.old'
+    }
+}
+Get-ChildItem $appDir -Force | Where-Object { $_.Name -ne 'RamLimiter.exe.old' } | Remove-Item -Recurse -Force
 Copy-Item $exe $appDir
 
 # Исходники (без target, результатов сборки и секретов)

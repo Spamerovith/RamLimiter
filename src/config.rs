@@ -11,6 +11,8 @@ pub struct Rule {
     pub name: String,
     pub limit_mb: u64,
     pub enabled: bool,
+    /// Авто-режим: лимит подбирается сам по загрузке памяти.
+    pub auto: bool,
 }
 
 impl Default for Rule {
@@ -19,6 +21,7 @@ impl Default for Rule {
             name: String::new(),
             limit_mb: 1024,
             enabled: true,
+            auto: false,
         }
     }
 }
@@ -71,6 +74,10 @@ fn path() -> PathBuf {
 }
 
 impl Config {
+    pub fn exists() -> bool {
+        path().exists()
+    }
+
     pub fn load() -> Self {
         std::fs::read_to_string(path())
             .ok()

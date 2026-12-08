@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 pub const MB: u64 = 1024 * 1024;
 pub const HISTORY_LEN: usize = 180;
-const RULE_COOLDOWN: Duration = Duration::from_secs(4);
+const RULE_COOLDOWN: Duration = Duration::from_secs(10);
+const AUTO_RULE_START: u32 = 70;
+const AUTO_RULE_HARD: u32 = 85;
 const AUTO_COOLDOWN: Duration = Duration::from_secs(30);
 const AUTO_MAX_PER_TICK: usize = 5;
 
@@ -123,6 +125,8 @@ fn fmt_mb(b: u64) -> String {
 fn run(shared: Arc<Mutex<Shared>>) {
     let self_pid = sys::current_pid();
     let mut last_trim: HashMap<u32, Instant> = HashMap::new();
+    // Цели авто-лимитов: (байт, жёсткий режим)
+    let mut auto_targets: HashMap<String, (u64, bool)> = HashMap::new();
     let mut tick: u64 = 0;
 
     loop {
@@ -170,21 +174,50 @@ fn run(shared: Arc<Mutex<Shared>>) {
                 }
                 let Some(idx) = by_key.get(&key) else { continue };
                 let total: u64 = idx.iter().map(|&i| procs[i].ws).sum();
-                let limit = rule.limit_mb * MB;
-                if total <= limit || total == 0 {
+                if total == 0 {
                     continue;
                 }
+                // Авто-режим: лимит подстраивается под загрузку памяти.
+                // Пока памяти хватает, приложение не трогаем вовсе.
+                let (limit, cooldown) = if rule.auto {
+                    if mem.load < AUTO_RULE_START {
+                        auto_targets.remove(&key);
+                        continue;
+                    }
+                    let hard = mem.load >= AUTO_RULE_HARD;
+                    let factor = if hard { 0.5 } else { 0.75 };
+                    let entry = auto_targets
+                        .entry(key.clone())
+                        .or_insert((((total as f64) * factor) as u64, hard));
+                    if hard && !entry.1 {
+                        *entry = ((entry.0 as f64 * 0.66) as u64, true);
+                    }
+                    let tgt = entry.0.max(64 * MB);
+                    if total <= tgt + (tgt / 10).max(32 * MB) {
+                        continue;
+                    }
+                    (tgt, AUTO_COOLDOWN)
+                } else {
+                    // Запас над лимитом, чтобы не ужимать приложение туда-обратно
+                    // (каждое лишнее ужатие раздувает «Memory Compression»).
+                    let limit = rule.limit_mb * MB;
+                    let slack = (limit / 10).max(32 * MB);
+                    if total <= limit + slack {
+                        continue;
+                    }
+                    (limit - limit / 20, RULE_COOLDOWN)
+                };
                 let mut group_freed = 0u64;
                 let mut order = idx.clone();
                 order.sort_by(|a, b| procs[*b].ws.cmp(&procs[*a].ws));
                 for i in order {
                     let (pid, ws) = (procs[i].pid, procs[i].ws);
-                    if pid == self_pid || !cooled(&last_trim, pid, RULE_COOLDOWN) {
+                    if pid == self_pid || !cooled(&last_trim, pid, cooldown) {
                         continue;
                     }
                     let share = (limit as f64 * ws as f64 / total as f64) as u64;
                     let target = share.max(8 * MB);
-                    if ws <= target + 2 * MB {
+                    if ws <= target + 4 * MB || (rule.auto && ws < 64 * MB) {
                         continue;
                     }
                     if cfg.low_priority {
@@ -200,9 +233,9 @@ fn run(shared: Arc<Mutex<Shared>>) {
                     trims += 1;
                     freed += group_freed;
                     events.push(format!(
-                        "{}: лимит {} — освобождено {}",
+                        "{}: {} — освобождено {}",
                         rule.name,
-                        fmt_mb(limit),
+                        if rule.auto { format!("авто (загрузка {}%)", mem.load) } else { format!("лимит {}", fmt_mb(rule.limit_mb * MB)) },
                         fmt_mb(group_freed)
                     ));
                 }

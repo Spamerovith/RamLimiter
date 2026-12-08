@@ -23,7 +23,8 @@ fn main() -> eframe::Result {
     // Один экземпляр. При перезапуске (обновление, права администратора)
     // ждём, пока старый процесс завершится.
     let mut tries = 0;
-    while !sys::acquire_single_instance("Local\\RamLimiter.SingleInstance") {
+    // --no-elevate: служебный режим для проверки (без UAC и без проверки экземпляра)
+    while !has("--no-elevate") && !sys::acquire_single_instance("Local\\RamLimiter.SingleInstance") {
         if wait && tries < 60 {
             tries += 1;
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -35,7 +36,7 @@ fn main() -> eframe::Result {
 
     // Сразу при запуске просим права администратора (окно UAC Windows).
     // Если пользователь откажется, продолжаем работу без них.
-    if !sys::is_admin() {
+    if !sys::is_admin() && !has("--no-elevate") {
         let mut params: Vec<&str> = args.iter().map(|s| s.as_str()).filter(|a| *a != "--wait").collect();
         params.push("--wait");
         if sys::restart_as_admin(&params.join(" ")) {
